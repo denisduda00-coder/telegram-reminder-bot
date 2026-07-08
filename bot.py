@@ -121,6 +121,11 @@ def tomorrow_iso() -> str:
 # --------------------------------------------------------------------------- #
 TIME_RE = re.compile(r"\b([01]?\d|2[0-3])[:.]([0-5]\d)\b")
 DATE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})?\b")
+INTERVAL_RE = re.compile(r"každ[ée]?\w*\s*(\d{1,2})\s*hod\w*", re.IGNORECASE)
+
+# Okno, v ktorom sa rozposielajú intervalové pripomienky ("každé N hodiny")
+INTERVAL_DAY_START = 8
+INTERVAL_DAY_END = 22
 
 
 def parse_time(text: str):
@@ -137,6 +142,33 @@ def parse_all_times(text: str):
     """Nájde VŠETKY časy HH:MM v texte. Vráti (zoznam_casov, text_bez_casov)."""
     times = [f"{int(h):02d}:{int(m):02d}" for h, m in TIME_RE.findall(text)]
     cleaned = TIME_RE.sub("", text).strip()
+    return times, cleaned
+
+
+def parse_interval(text: str, start_hour: int = None):
+    """
+    Nájde vzor 'každé N hodiny/hodín'. Vráti (zoznam_casov alebo None, text_bez_vzoru).
+    Časy sa generujú od `start_hour` (alebo od aktuálnej hodiny) do INTERVAL_DAY_END,
+    v kroku N hodín.
+    """
+    m = INTERVAL_RE.search(text)
+    if not m:
+        return None, text
+    n = int(m.group(1))
+    cleaned = (text[: m.start()] + text[m.end():]).strip()
+
+    if start_hour is None:
+        now = now_local()
+        start_hour = now.hour + (1 if now.minute > 0 else 0)
+    start_hour = max(start_hour, INTERVAL_DAY_START)
+
+    times = []
+    h = start_hour
+    while h <= INTERVAL_DAY_END:
+        times.append(f"{h:02d}:00")
+        h += n
+    if not times:
+        times = [f"{INTERVAL_DAY_END:02d}:00"]
     return times, cleaned
 
 
@@ -191,26 +223,42 @@ def clean_text(text: str) -> str:
 # --------------------------------------------------------------------------- #
 #  Vytváranie / dotazy úloh
 # --------------------------------------------------------------------------- #
-def add_once_or_goal(raw: str) -> sqlite3.Row:
-    """Pridá jednorazovú úlohu (s dátumom/časom) alebo dlhodobý cieľ (bez termínu)."""
+def add_once_or_goal(raw: str) -> list:
+    """
+    Pridá jednorazovú úlohu (s dátumom/časom) alebo dlhodobý cieľ (bez termínu).
+    Podporuje viacero časov naraz (explicitne vypísaných, alebo cez 'každé N hodiny') -
+    v tom prípade vytvorí jednu úlohu na každý čas. Vráti zoznam vytvorených riadkov.
+    """
     due_date, rest = parse_date(raw)
-    due_time, rest = parse_time(rest)
+
+    # najprv skús "každé N hodiny" (interval), inak vezmi všetky explicitné časy
+    is_today = due_date is None or due_date == today_iso()
+    interval_times, rest_after_interval = parse_interval(
+        rest, start_hour=None if is_today else INTERVAL_DAY_START
+    )
+    if interval_times:
+        times, rest = interval_times, rest_after_interval
+    else:
+        times, rest = parse_all_times(rest)
+
     text = clean_text(rest) or raw.strip()
 
-    ttype = "once" if (due_date or due_time) else "goal"
-    # ak je čas ale nie dátum -> predpokladáme dnes
-    if due_time and not due_date:
+    ttype = "once" if (due_date or times) else "goal"
+    if times and not due_date:
         due_date = today_iso()
 
+    times_list = times or [None]
+    rows = []
     with get_conn() as conn:
-        cur = conn.execute(
-            "INSERT INTO tasks(text, type, due_date, due_time, created_at) "
-            "VALUES(?,?,?,?,?)",
-            (text, ttype, due_date, due_time, now_local().isoformat()),
-        )
-        task_id = cur.lastrowid
-        row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-    return row
+        for t in times_list:
+            cur = conn.execute(
+                "INSERT INTO tasks(text, type, due_date, due_time, created_at) "
+                "VALUES(?,?,?,?,?)",
+                (text, ttype, due_date, t, now_local().isoformat()),
+            )
+            task_id = cur.lastrowid
+            rows.append(conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+    return rows
 
 
 def add_recurring(raw: str) -> list:
@@ -351,8 +399,9 @@ async def cmd_pridaj(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not raw:
         await update.message.reply_text("Napíš čo pridať, napr.: /pridaj zajtra 13:30 doktor")
         return
-    row = add_once_or_goal(raw)
-    await update.message.reply_text("Pridané:\n" + fmt_task(row))
+    rows = add_once_or_goal(raw)
+    label = "Pridané úlohy:" if len(rows) > 1 else "Pridané:"
+    await update.message.reply_text(label + "\n" + "\n".join(fmt_task(r) for r in rows))
 
 
 async def cmd_pravidelne(update: Update, context: ContextTypes.DEFAULT_TYPE):
