@@ -133,6 +133,13 @@ def parse_time(text: str):
     return f"{hh:02d}:{mm:02d}", cleaned
 
 
+def parse_all_times(text: str):
+    """Nájde VŠETKY časy HH:MM v texte. Vráti (zoznam_casov, text_bez_casov)."""
+    times = [f"{int(h):02d}:{int(m):02d}" for h, m in TIME_RE.findall(text)]
+    cleaned = TIME_RE.sub("", text).strip()
+    return times, cleaned
+
+
 def parse_date(text: str):
     """
     Nájde dátum. Podporuje: dnes, zajtra, pozajtra, DD.MM. alebo DD.MM.YYYY.
@@ -206,14 +213,15 @@ def add_once_or_goal(raw: str) -> sqlite3.Row:
     return row
 
 
-def add_recurring(raw: str) -> sqlite3.Row:
+def add_recurring(raw: str) -> list:
     """
-    Pridá opakujúcu sa pripomienku.
+    Pridá opakujúcu sa pripomienku (aj viackrát denne, ak je zadaných viac časov).
     'denne'/'každý deň' -> daily, deň v týždni -> weekly.
+    Vráti zoznam vytvorených riadkov (1 riadok na každý zadaný čas, alebo 1 bez času).
     """
     low = raw.lower()
     weekday, rest = parse_weekday(raw)
-    due_time, rest = parse_time(rest)
+    due_times, rest = parse_all_times(rest)
 
     if weekday is not None:
         ttype = "weekly"
@@ -225,16 +233,19 @@ def add_recurring(raw: str) -> sqlite3.Row:
         ttype = "daily"
 
     text = clean_text(rest) or raw.strip()
+    times = due_times or [None]  # bez času -> jedna pripomienka bez pevného času
 
+    rows = []
     with get_conn() as conn:
-        cur = conn.execute(
-            "INSERT INTO tasks(text, type, due_time, weekday, created_at) "
-            "VALUES(?,?,?,?,?)",
-            (text, ttype, due_time, weekday, now_local().isoformat()),
-        )
-        task_id = cur.lastrowid
-        row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-    return row
+        for t in times:
+            cur = conn.execute(
+                "INSERT INTO tasks(text, type, due_time, weekday, created_at) "
+                "VALUES(?,?,?,?,?)",
+                (text, ttype, t, weekday, now_local().isoformat()),
+            )
+            task_id = cur.lastrowid
+            rows.append(conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+    return rows
 
 
 def is_recurring_done_today(row) -> bool:
@@ -353,8 +364,9 @@ async def cmd_pravidelne(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/pravidelne štvrtok testosterón pichnutie"
         )
         return
-    row = add_recurring(raw)
-    await update.message.reply_text("Pridaná pravidelná pripomienka:\n" + fmt_task(row))
+    rows = add_recurring(raw)
+    label = "Pridané pravidelné pripomienky:" if len(rows) > 1 else "Pridaná pravidelná pripomienka:"
+    await update.message.reply_text(label + "\n" + "\n".join(fmt_task(r) for r in rows))
 
 
 async def cmd_dnes(update: Update, context: ContextTypes.DEFAULT_TYPE):
