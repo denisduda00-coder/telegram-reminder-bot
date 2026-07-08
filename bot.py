@@ -216,7 +216,10 @@ def parse_weekday(text: str):
 def clean_text(text: str) -> str:
     """Odstráni prebytočné spojky/medzery z rozparsovaného textu."""
     text = re.sub(r"\s+", " ", text).strip()
-    text = re.sub(r"^(o|na|v|vo|do|každ\w*|kazd\w*)\s+", "", text, flags=re.IGNORECASE).strip()
+    # odstráň osamotené spojky ("o", "na", "v"...), ktoré zvýšia po vytiahnutí dní/časov
+    text = re.sub(r"\b(o|na|vo|do)\b\s*", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"^(v|každ\w*|kazd\w*)\s+", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"\s+", " ", text).strip()
     return text
 
 
@@ -261,27 +264,97 @@ def add_once_or_goal(raw: str) -> list:
     return rows
 
 
+def parse_weekly_multi(raw: str):
+    """
+    Nájde jeden alebo viac dní v týždni, každý voliteľne so svojím vlastným časom
+    (napr. 'utorok 8:00 štvrtok 10:00 nedeľu 12:00'). Čas sa vždy páruje s NAJBLIŽŠÍM
+    predchádzajúcim dňom. Ak je za jedným dňom viac časov (napr. 'štvrtok 9:00 15:00'),
+    vytvorí pre ten deň viac záznamov (jeden na každý čas).
+
+    Vráti (zoznam {"weekday":int, "time":str|None}, text_bez_dni_a_casov) alebo
+    (None, raw) ak sa nenašiel žiadny deň.
+    """
+    matches = []
+    low = raw.lower()
+    for word, idx in SK_WEEKDAYS.items():
+        for m in re.finditer(rf"\b{word}\b", low):
+            matches.append((m.start(), m.end(), "day", idx))
+    for m in TIME_RE.finditer(raw):
+        matches.append((m.start(), m.end(), "time", f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"))
+
+    if not any(k == "day" for _, _, k, _ in matches):
+        return None, raw
+
+    matches.sort(key=lambda x: x[0])
+
+    entries = []
+    current = None       # posledný pridaný záznam, ak ešte čaká na čas
+    last_weekday = None   # posledný videný deň (pre replikáciu pri viac časoch za sebou)
+    default_time = None   # čas nájdený skôr, než akýkoľvek deň
+
+    for _, _, kind, value in matches:
+        if kind == "day":
+            entry = {"weekday": value, "time": None}
+            entries.append(entry)
+            current = entry
+            last_weekday = value
+        else:
+            if current is not None and current["time"] is None:
+                current["time"] = value
+                current = None
+            elif last_weekday is not None:
+                entries.append({"weekday": last_weekday, "time": value})
+            else:
+                default_time = value
+
+    for e in entries:
+        if e["time"] is None:
+            e["time"] = default_time
+
+    spans = sorted((s, e) for s, e, _, _ in matches)
+    pieces, last = [], 0
+    for s, e in spans:
+        pieces.append(raw[last:s])
+        last = e
+    pieces.append(raw[last:])
+    cleaned = "".join(pieces)
+
+    return entries, cleaned
+
+
 def add_recurring(raw: str) -> list:
     """
-    Pridá opakujúcu sa pripomienku (aj viackrát denne, ak je zadaných viac časov).
-    'denne'/'každý deň' -> daily, deň v týždni -> weekly.
-    Vráti zoznam vytvorených riadkov (1 riadok na každý zadaný čas, alebo 1 bez času).
+    Pridá opakujúcu sa pripomienku.
+    - Ak text obsahuje deň/dni v týždni (aj viac naraz, každý pokojne s vlastným časom) -> weekly.
+    - Inak 'denne'/'každý deň' (aj viackrát denne / 'každé N hodiny') -> daily.
+    Vráti zoznam vytvorených riadkov.
     """
-    low = raw.lower()
-    weekday, rest = parse_weekday(raw)
-    due_times, rest = parse_all_times(rest)
+    weekly_entries, rest = parse_weekly_multi(raw)
 
-    if weekday is not None:
-        ttype = "weekly"
-    elif any(k in low for k in ("denne", "kazdy den", "každý deň", "kazdy den", "denně")):
-        ttype = "daily"
-        rest = re.sub(r"každý deň|kazdy den|denne|denně", "", rest, flags=re.IGNORECASE).strip()
+    if weekly_entries:
+        text = clean_text(rest) or raw.strip()
+        rows = []
+        with get_conn() as conn:
+            for e in weekly_entries:
+                cur = conn.execute(
+                    "INSERT INTO tasks(text, type, due_time, weekday, created_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (text, "weekly", e["time"], e["weekday"], now_local().isoformat()),
+                )
+                task_id = cur.lastrowid
+                rows.append(conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+        return rows
+
+    # bez dňa v týždni -> denná pripomienka (podporuje aj 'každé N hodiny' a viac časov)
+    interval_times, rest = parse_interval(raw, start_hour=INTERVAL_DAY_START)
+    if interval_times:
+        due_times = interval_times
     else:
-        # default: denne
-        ttype = "daily"
+        due_times, rest = parse_all_times(rest)
 
+    rest = re.sub(r"každý deň|kazdy den|denne|denně", "", rest, flags=re.IGNORECASE).strip()
     text = clean_text(rest) or raw.strip()
-    times = due_times or [None]  # bez času -> jedna pripomienka bez pevného času
+    times = due_times or [None]
 
     rows = []
     with get_conn() as conn:
@@ -289,7 +362,7 @@ def add_recurring(raw: str) -> list:
             cur = conn.execute(
                 "INSERT INTO tasks(text, type, due_time, weekday, created_at) "
                 "VALUES(?,?,?,?,?)",
-                (text, ttype, t, weekday, now_local().isoformat()),
+                (text, "daily", t, None, now_local().isoformat()),
             )
             task_id = cur.lastrowid
             rows.append(conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
